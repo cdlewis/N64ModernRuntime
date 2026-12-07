@@ -49,10 +49,21 @@ struct ViState {
     uint32_t state;
     uint32_t control;
     int retrace_count = 1;
+    float x_scale = 1.0f;
+    float y_scale = 1.0f;
 };
 
+#define VI_STATE_MODE_UPDATED 0x01
+#define VI_STATE_XSCALE_UPDATED 0x02
+#define VI_STATE_YSCALE_UPDATED 0x04
 #define VI_STATE_BLACK 0x20
 #define VI_STATE_REPEATLINE 0x40
+
+static std::atomic<uint32_t> vi_refresh_rate{60};
+
+uint32_t ultramodern::get_vi_refresh_rate() {
+    return vi_refresh_rate.load(std::memory_order_relaxed);
+}
 
 static struct {
     struct {
@@ -88,7 +99,18 @@ static struct {
                 hStart = 0;
             }
 
+            uint32_t xScale = common_regs->xScale;
             uint32_t yScale = field_regs->yScale;
+            // Match libultra's 2.10 scale calculation, retaining subpixel offsets.
+            constexpr uint32_t scale_mask = 0xFFF;
+            if (next_state->state & VI_STATE_XSCALE_UPDATED) {
+                xScale = (xScale & ~scale_mask) |
+                    (static_cast<uint32_t>(next_state->x_scale * (xScale & scale_mask)) & scale_mask);
+            }
+            if (next_state->state & VI_STATE_YSCALE_UPDATED) {
+                yScale = (yScale & ~scale_mask) |
+                    (static_cast<uint32_t>(next_state->y_scale * (yScale & scale_mask)) & scale_mask);
+            }
             if (next_state->state & VI_STATE_REPEATLINE) {
                 yScale = 0;
                 origin = framebuffer;
@@ -107,8 +129,8 @@ static struct {
             regs.VI_V_START_REG = field_regs->vStart; // TODO implement osViExtendVStart
             regs.VI_V_BURST_REG = field_regs->vBurst;
             regs.VI_INTR_REG = field_regs->vIntr;
-            regs.VI_X_SCALE_REG = common_regs->xScale; // TODO implement osViSetXScale
-            regs.VI_Y_SCALE_REG = yScale; // TODO implement osViSetYScale
+            regs.VI_X_SCALE_REG = xScale;
+            regs.VI_Y_SCALE_REG = yScale;
             regs.VI_STATUS_REG = next_state->control;
             
             // Swap VI states.
@@ -192,10 +214,20 @@ void vi_thread_func() {
     using namespace std::chrono_literals;
 
     int remaining_retraces = 1;
+    uint32_t current_rate = ultramodern::get_vi_refresh_rate();
+    uint64_t rate_start_vis = 0;
+    auto rate_start_time = ultramodern::get_start();
 
     while (!exited) {
-        // Determine the next VI time (more accurate than adding 16ms each VI interrupt)
-        auto next = ultramodern::get_start() + (total_vis * 1000000us) / (60 * ultramodern::get_speed_multiplier());
+        const uint32_t requested_rate = ultramodern::get_vi_refresh_rate();
+        if (requested_rate != current_rate) {
+            // Keep the VI counter continuous when startup switches video standards.
+            current_rate = requested_rate;
+            rate_start_vis = total_vis;
+            rate_start_time = std::chrono::high_resolution_clock::now();
+        }
+        auto next = rate_start_time + ((total_vis - rate_start_vis) * 1000000us) /
+            (current_rate * ultramodern::get_speed_multiplier());
         //if (next > std::chrono::high_resolution_clock::now()) {
         //    printf("Sleeping for %" PRIu64 " us to get from %" PRIu64 " us to %" PRIu64 " us \n",
         //        (next - std::chrono::high_resolution_clock::now()) / 1us,
@@ -210,9 +242,9 @@ void vi_thread_func() {
             next = std::chrono::high_resolution_clock::now();
         }
         ultramodern::sleep_until(next);
-        auto time_now = ultramodern::time_since_start();
         // Calculate how many VIs have passed
-        uint64_t new_total_vis = (time_now * (60 * ultramodern::get_speed_multiplier()) / 1000ms) + 1;
+        uint64_t new_total_vis = rate_start_vis + ((std::chrono::high_resolution_clock::now() - rate_start_time) *
+            (current_rate * ultramodern::get_speed_multiplier()) / 1000ms) + 1;
         if (new_total_vis > total_vis + 1) {
             //printf("Skipped % " PRId64 " frames in VI interupt thread!\n", new_total_vis - total_vis - 1);
         }
@@ -232,7 +264,10 @@ void vi_thread_func() {
         events_context.action_queue.enqueue(ScreenUpdateAction{ events_context.vi.regs });
 
         // Update VI registers and swap VI modes.
-        events_context.vi.update_vi();
+        {
+            std::lock_guard lock{events_context.message_mutex};
+            events_context.vi.update_vi();
+        }
 
         // If the game has started, handle sending VI and AI events.
         if (ultramodern::is_game_started()) {
@@ -469,6 +504,9 @@ extern "C" void osViSetMode(RDRAM_ARG PTR(OSViMode) mode_) {
     OSViMode* mode = TO_PTR(OSViMode, mode_);
     ViState* next_state = events_context.vi.get_next_state();
     next_state->mode = mode;
+    // osViSetMode replaces pending flags, including explicit scale overrides.
+    next_state->state = VI_STATE_MODE_UPDATED;
+    vi_refresh_rate.store(mode->comRegs.vSync >= 600 ? 50 : 60, std::memory_order_relaxed);
     next_state->control = next_state->mode->comRegs.ctrl;
 }
 
@@ -543,15 +581,17 @@ extern "C" void osViRepeatLine(uint8_t active) {
 }
 
 extern "C" void osViSetXScale(float scale) {
-    if (scale != 1.0f) {
-        assert(false);
-    }
+    std::lock_guard lock{events_context.message_mutex};
+    ViState* next_state = events_context.vi.get_next_state();
+    next_state->x_scale = scale;
+    next_state->state |= VI_STATE_XSCALE_UPDATED;
 }
 
 extern "C" void osViSetYScale(float scale) {
-    if (scale != 1.0f) {
-        assert(false);
-    }
+    std::lock_guard lock{events_context.message_mutex};
+    ViState* next_state = events_context.vi.get_next_state();
+    next_state->y_scale = scale;
+    next_state->state |= VI_STATE_YSCALE_UPDATED;
 }
 
 extern "C" PTR(void) osViGetNextFramebuffer() {
